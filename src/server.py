@@ -15,10 +15,15 @@ from dotenv import dotenv_values
 from fastmcp import FastMCP
 
 from ._version import __version__
+from .log_redaction import register_secrets
 from .services.cache import Cache, describe_database_url
 
 # Import our service modules
-from .services.homeassistant import HomeAssistantClient
+from .services.homeassistant import (
+    HomeAssistantClient,
+    describe_error,
+    register_ha_secrets,
+)
 
 # Load environment variables with correct precedence
 config: dict[str, str | None] = {}
@@ -99,7 +104,9 @@ def get_ha_service() -> HomeAssistantClient | None:
                 _ha_service = None
                 return None
         except Exception as e:
-            logger.error(f"Failed to initialize Home Assistant service: {e}")
+            logger.error(
+                "Failed to initialize Home Assistant service: %s", describe_error(e)
+            )
             return None
 
     return _ha_service
@@ -430,6 +437,11 @@ def initialize_services() -> None:
 
 
 if __name__ == "__main__":
+    # Redact HA_TOKEN and HA_URL (password, path prefix) from every log record before
+    # anything logs; the service registers them again when it is configured.
+    register_secrets()
+    register_ha_secrets(os.getenv("HA_URL"), os.getenv("HA_TOKEN"))
+
     # Run the MCP server
     logger.info("Starting HomeAssistantMCP server...")
 
@@ -442,5 +454,7 @@ if __name__ == "__main__":
             "Home Assistant not configured. Set HA_URL and HA_TOKEN in .env.local or .env"
         )
 
-    # Run the server using stdio transport
-    mcp.run()
+    # stdio only, explicitly: with no argument FastMCP takes the transport from
+    # FASTMCP_TRANSPORT (environment or a loaded .env), which could serve HTTP on
+    # any interface with no key and no bind check. HTTP is src.server_remote's job.
+    mcp.run(transport="stdio")

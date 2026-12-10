@@ -1,13 +1,25 @@
 """Unit tests for Home Assistant service"""
 
+import asyncio
+import base64
+import json
+import logging
+import secrets
+import socket
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import pytest
 import requests
+from fastmcp import Client, FastMCP
 
 from src.services.homeassistant import (
     ConnectionType,
     HomeAssistantClient,
+    HomeAssistantError,
     HomeAssistantService,
 )
 
@@ -565,21 +577,142 @@ class TestHomeAssistantService:
         with pytest.raises(ValueError, match="Failed to retrieve"):
             service.get_states()
 
-    @patch("requests.get")
-    def test_authentication_error(self, mock_get):
-        """Test authentication error handling"""
-        service = HomeAssistantService("http://localhost", "token")
 
-        mock_response = Mock()
-        mock_response.status_code = 401
-        mock_response.raise_for_status.side_effect = requests.HTTPError(
-            "401 Unauthorized"
+class _StatusHandler(BaseHTTPRequestHandler):
+    """Answers every request with the server's status and body kind.
+
+    The echo bodies stand in for a reverse proxy or front end whose error page
+    repeats the request line and headers (path prefix, Authorization).
+    """
+
+    def _answer(self) -> None:
+        echo = f"{self.command} {self.path} {dict(self.headers)}"
+        body = {
+            "empty": "",
+            "html-echo": f"<html><body><h1>Error</h1><pre>{echo}</pre></body></html>",
+            "json-echo": json.dumps({"error": "rejected", "request": echo}),
+            # Header first, so it falls inside the 200-character cap.
+            "json-message-echo": json.dumps(
+                {"message": f"Rejected {self.headers.get('Authorization')} {echo}"}
+            ),
+            "ha-message": json.dumps({"message": "Entity not found."}),
+        }[self.server.body].encode()  # type: ignore[attr-defined]
+        self.send_response(self.server.status)  # type: ignore[attr-defined]
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@contextmanager
+def _home_assistant(status: int | None, body: str) -> Iterator[int]:
+    """Port of a local stand-in answering `status`, or of nothing (None)."""
+    if status is None:
+        with socket.socket() as spare:  # picked by the OS, closed again
+            spare.bind(("127.0.0.1", 0))
+            port = spare.getsockname()[1]
+        yield port
+        return
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StatusHandler)
+    server.status = status  # type: ignore[attr-defined]
+    server.body = body  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+_FAILING_TOOLS = [
+    ("get_ha_states", {}),
+    ("get_ha_services", {}),
+    ("get_ha_devices", {}),
+    ("get_entity_history", {"entity_id": "light.kitchen"}),
+    (
+        "call_home_assistant_service",
+        {"domain": "light", "service": "turn_on", "entity_id": "light.kitchen"},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "message"),
+    [
+        (401, "empty", None),
+        (404, "empty", None),
+        (500, "empty", None),
+        (None, "empty", None),
+        # A front end that repeats the request (path prefix, Authorization header).
+        (400, "html-echo", None),
+        (403, "json-echo", None),
+        (500, "json-message-echo", "Rejected"),
+        # Home Assistant's own error shape still reaches the client.
+        (400, "ha-message", "Entity not found."),
+    ],
+    ids=[
+        "401",
+        "404",
+        "500",
+        "connection-refused",
+        "400-html-echo",
+        "403-json-echo",
+        "500-json-message-echo",
+        "400-ha-message",
+    ],
+)
+def test_failures_never_echo_the_home_assistant_url(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    status: int | None,
+    body: str,
+    message: str | None,
+) -> None:
+    # requests puts the whole URL (userinfo and path included) in its error text.
+    user, password = "hauser" + secrets.token_hex(4), "pw" + secrets.token_hex(8)
+    prefix, token = "/p" + secrets.token_hex(8), "t" + secrets.token_urlsafe(32)
+    # userinfo in the URL makes requests send it as Basic auth.
+    basic = base64.b64encode(f"{user}:{password}".encode()).decode()
+    caplog.set_level(logging.DEBUG)
+    with _home_assistant(status, body) as port:
+        mcp = FastMCP("ha-error-test")
+        client = HomeAssistantClient(
+            url=f"http://{user}:{password}@127.0.0.1:{port}{prefix}",
+            access_token=token,
+            mcp=mcp,
         )
-        mock_get.return_value = mock_response
+        results = [repr(client.test_connection())]
+        try:  # not a tool; its result or error text is what a caller would see
+            results.append(repr(client.fire_event("probe")))
+        except HomeAssistantError as exc:
+            results.append(str(exc))
 
-        # get_states raises ValueError on auth error
-        with pytest.raises(ValueError, match="401 Unauthorized"):
-            service.get_states()
+        async def call_tools() -> None:
+            async with Client(mcp) as session:
+                for name, arguments in _FAILING_TOOLS:
+                    result = await session.call_tool(
+                        name, arguments, raise_on_error=False
+                    )
+                    results.append(repr(result))
+
+        asyncio.run(call_tools())
+    returned, logged = "\n".join(results), caplog.text + capsys.readouterr().err
+    for secret in (user, password, prefix, token, basic):
+        assert secret not in returned
+        assert secret not in logged
+    # What is said instead: the status, or the origin it could not reach.
+    expected = f"HTTP {status}" if status else f"http://127.0.0.1:{port}"
+    assert expected in returned
+    assert expected in logged
+    if message:  # a JSON `message` comes through, masked and capped
+        assert f"HTTP {status}: {message}" in returned
+    if body.endswith("echo"):
+        assert "<html>" not in returned and "rejected" not in returned
 
 
 class TestHomeAssistantClient:
