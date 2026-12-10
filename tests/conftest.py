@@ -1,10 +1,38 @@
 """Shared fixtures and configuration for tests"""
 
+import logging
 import os
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import dotenv
 import pytest
+
+# Tests never read a developer's .env / .env.local: src.server loads them on import and
+# src.server_remote on start, and they can hold a real HA_URL / HA_TOKEN. Patched before
+# any test module imports src, so the `from dotenv import ...` there binds these.
+dotenv.load_dotenv = lambda *args, **kwargs: False
+dotenv.dotenv_values = lambda *args, **kwargs: {}
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_redaction(monkeypatch):
+    """Each test starts with a redaction filter that knows no secret, installed nowhere.
+
+    The filter and the record factory are process-global, and constructing a Home
+    Assistant service registers its URL and token; without this a secret registered
+    by an earlier test would keep redacting and hide a missing registration later.
+    """
+    from src import log_redaction
+
+    monkeypatch.setattr(
+        log_redaction, "_redacting_filter", log_redaction._SecretRedactingFilter()
+    )
+    factory = logging.getLogRecordFactory()
+    assert not isinstance(factory, log_redaction._RedactingRecordFactory)
+    yield
+    logging.setLogRecordFactory(factory)
+
 
 # ============================================================================
 # Mock Classes

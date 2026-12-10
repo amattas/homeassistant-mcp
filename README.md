@@ -66,17 +66,16 @@ DEBUG=false
 # CACHE_BACKEND=memory
 ```
 
-### 3. Run with Docker Compose
+`.env.local` (and `.env`) are read only when you run the server with Python from this
+directory. The Docker image and Compose take their settings from the environment.
 
-```bash
-docker-compose up --build
-```
+There are two ways to run the server: over stdio on your own machine (step 3), or as an
+HTTP server in Docker (step 4).
 
-The server will start in stdio mode, ready to accept MCP connections.
+### 3. Local stdio server for Claude Desktop
 
-### 4. Connect to Claude Desktop
-
-Add this configuration to your Claude Desktop config file:
+Install the project into a Python 3.14 environment (`pip install -e .`), then add this to
+your Claude Desktop config file:
 
 **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
 **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
@@ -85,14 +84,32 @@ Add this configuration to your Claude Desktop config file:
 {
   "mcpServers": {
     "homeassistant": {
-      "command": "docker",
-      "args": ["compose", "-f", "/path/to/homeassistant-mcp/docker-compose.yml", "run", "--rm", "homeassistant-mcp"]
+      "command": "/path/to/your/environment/bin/python",
+      "args": ["-m", "src.server"],
+      "env": {
+        "HA_URL": "http://homeassistant.local:8123",
+        "HA_TOKEN": "<HA_TOKEN>"
+      }
     }
   }
 }
 ```
 
-Restart Claude Desktop to activate the server.
+Restart Claude Desktop to activate the server. `python -m src.server` speaks stdio only and
+opens no network port.
+
+### 4. HTTP server in Docker
+
+```bash
+export HA_URL=http://homeassistant.local:8123 HA_TOKEN=<HA_TOKEN>
+export MCP_API_KEY=<MCP_API_KEY> MD5_SALT=<MD5_SALT>
+docker compose up --build
+```
+
+Compose stops before starting anything if `HA_URL`, `HA_TOKEN` or `MCP_API_KEY` is unset
+or empty. The container runs the HTTP server described in [Authentication](#authentication);
+point an MCP client that supports streamable HTTP servers at the authenticated URL, behind
+TLS.
 
 ## Configuration
 
@@ -100,13 +117,73 @@ Restart Claude Desktop to activate the server.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `HA_URL` | Yes | - | Home Assistant URL (e.g., http://homeassistant.local:8123) |
+| `HA_URL` | Yes | - | Home Assistant URL (e.g., http://homeassistant.local:8123). It must not contain credentials (`user:password@`, which would replace `HA_TOKEN` and fail authentication), a query or a fragment; the server warns at startup if it does |
 | `HA_TOKEN` | Yes | - | Long-lived access token |
 | `HA_VERIFY_SSL` | No | `true` | Verify SSL certificates (set to false for self-signed) |
-| `DEBUG` | No | `false` | Enable debug logging |
+| `DEBUG` | No | `false` | Enable debug logging. The HTTP server still keeps `sse_starlette` and `mcp.server.sse` at INFO, because at DEBUG they log whole MCP messages (tool results, Home Assistant state) |
 | `DATABASE_URL` | No | - | PostgreSQL URL for the response cache (e.g. `postgresql://user:pw@host:5432/homeassistant_mcp?sslmode=require`). Unset: no cache |
 | `CACHE_BACKEND` | No | - | Set to `memory` for a process-local cache (local development); takes precedence over `DATABASE_URL` |
 | `CACHE_TTL_<NAME>` | No | see `docs/configuration.md` | Override a cache TTL in seconds (`HA_STATES`, `HA_DEVICE_LIST`, `HA_ENTITY_LIST`, `HA_AREAS`, `HA_SERVICES`) |
+| `MCP_API_KEY` | HTTP server: yes, unless `HOST` is loopback | - | Path-secret key; see [Authentication](#authentication) |
+| `MD5_SALT` | No | empty | Salt prefixed to the key before hashing (SHA-256; the name is historical) |
+| `HOST` | No | `0.0.0.0` | Address the HTTP server binds. Surrounding spaces and one surrounding pair of square brackets (whatever is inside them) are removed and it is lowercased (`[::1]` binds `::1`, `[localhost]` binds `localhost`) |
+| `PORT` | No | `8080` | Port the HTTP server binds (1-65535); the image's health check follows it |
+
+## Authentication
+
+The HTTP server (`python -m src.server_remote`, the Docker image's command) authenticates
+with a secret path. MCP is served only at:
+
+```
+https://<host>/app/<MCP_API_KEY>/<HASH>/mcp
+```
+
+where `<HASH>` is the lowercase hex SHA-256 of `MD5_SALT` followed by `MCP_API_KEY` (of the
+key alone when `MD5_SALT` is unset). Compute it with:
+
+```bash
+printf '%s' "$MD5_SALT$MCP_API_KEY" | shasum -a 256
+```
+
+or print the whole URL (redacted unless you pass `--show-secrets`) with
+`python scripts/verify_auth.py --domain <host>`.
+
+- `GET /app/health` is public and returns only status, server name and version (in
+  keyless mode it is behind the `Host`/`Origin` check below, like every other route).
+- If connecting to Home Assistant fails on the first authenticated MCP request, that
+  request gets an empty 503 and the next one tries again.
+- A request under `/app/` that does not carry the key and hash gets an empty 404 after a
+  30-second delay (brute-force tarpit) and never reaches Home Assistant. The server never
+  redirects (not even to add or drop a trailing slash), so a secret path is never echoed
+  in a `Location` header.
+- `MCP_API_KEY` may contain only ASCII letters, digits, `-` and `_`, with at least one
+  letter or digit; anything else (including non-ASCII letters or a trailing newline) stops
+  the server at startup. Use at least 32 random characters, for example
+  `openssl rand -hex 32`; keys under 16 characters log a warning.
+- Without `MCP_API_KEY` (unset or empty) the server serves MCP unauthenticated at `/mcp`,
+  and only when `HOST` is a loopback address: `localhost`, an IPv4 address in
+  `127.0.0.0/8`, or `::1` (IPv4-mapped `::ffff:127.0.0.1` and scoped `::1%lo0` are not
+  accepted). On every route (health and unknown paths included) it then answers 421 to a
+  `Host` header that is not loopback and 403 to a foreign `Origin` (DNS-rebinding
+  protection), before anything can reach Home Assistant. With any other `HOST`, including
+  the default `0.0.0.0`, it refuses to start and exits with status 1: set `MCP_API_KEY`,
+  or set `HOST=127.0.0.1`.
+- If `HOST`/`PORT` cannot be bound (port in use, an invalid host name, or a `127.x`
+  address no interface has, as on macOS for anything but `127.0.0.1`), the server also
+  exits with status 1.
+- The key, its hash, `HA_TOKEN` and the secret parts of `HA_URL` (its password and path
+  prefix) are redacted from every log line, and the server writes no access log. A value
+  shorter than 8 characters is not redacted (it would mangle ordinary text); the server
+  logs a warning naming the variable. The stdio server (`python -m src.server`) redacts
+  `HA_TOKEN` and `HA_URL` the same way.
+- Errors from Home Assistant, in the logs and in tool results, give the HTTP status or
+  `scheme://host:port` only, never the full `HA_URL`.
+- The secret travels in the URL: serve it only over TLS (terminate TLS at a gateway in
+  front of the server) and turn off request-path logging at that gateway and any proxy.
+
+Only the `src.server_remote` entry point serves HTTP with these authentication and bind
+checks. `python -m src.server` is stdio-only (it ignores `FASTMCP_TRANSPORT`); an HTTP
+transport you start yourself from the `mcp` object bypasses the checks.
 
 ## Available MCP Tools
 
@@ -206,9 +283,13 @@ export HA_URL=http://homeassistant.local:8123
 export HA_TOKEN=your-token
 ```
 
-4. Run the server:
+4. Run the server, over stdio:
 ```bash
-python server.py
+python -m src.server
+```
+or as the HTTP server (see [Authentication](#authentication) for `MCP_API_KEY`/`HOST`):
+```bash
+HOST=127.0.0.1 python -m src.server_remote
 ```
 
 ### Running the tests
@@ -232,8 +313,11 @@ docker stop pgtest
 Build and run:
 ```bash
 docker build -t homeassistant-mcp .
-docker run -e HA_URL=http://... -e HA_TOKEN=... homeassistant-mcp
+docker run -p 8080:8080 -e HA_URL -e HA_TOKEN -e MCP_API_KEY -e MD5_SALT homeassistant-mcp
 ```
+
+The `-e NAME` form passes each value from your shell, so it stays off the command line.
+Without `MCP_API_KEY` the container exits at once (see [Authentication](#authentication)).
 
 ## Testing
 
@@ -300,10 +384,13 @@ You can test the server by connecting via Claude Desktop and asking:
 The Home Assistant MCP server follows this architecture:
 
 ```
-Claude Desktop
-     ↓ (stdio)
-Docker Container
-     ↓
+Claude Desktop (local)              MCP client (remote)
+     ↓ stdio                             ↓ HTTPS, /app/<MCP_API_KEY>/<HASH>/mcp
+python -m src.server                TLS gateway → Docker container
+                                         ↓
+                                    python -m src.server_remote (HTTP, path auth)
+     └──────────────┬───────────────────┘
+                    ↓
 MCP Server (FastMCP)
      ↓
 Home Assistant Client

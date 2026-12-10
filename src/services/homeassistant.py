@@ -1,17 +1,26 @@
 """Home Assistant service implementation for MCP integration via Nabu Casa or local connection"""
 
+import functools
 import json
 import logging
 import os
 import ssl
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import requests
 import websocket
 
+from ..log_redaction import (
+    MIN_REDACTED_LENGTH,
+    mask_secrets,
+    register_secrets,
+    safe_url,
+    url_secrets,
+)
 from .cache import CacheConfig, CacheTTL, cache_aside
 
 if TYPE_CHECKING:
@@ -20,6 +29,133 @@ if TYPE_CHECKING:
     from .cache import Cache
 
 logger = logging.getLogger(__name__)
+
+
+def register_ha_secrets(url: str | None, token: str | None) -> None:
+    """Redact the Home Assistant URL (password, path prefix) and token from all logs.
+
+    Warns, naming the setting only, when the token or the URL's password is too
+    short to be redacted.
+    """
+    skipped = set(register_secrets(token, *url_secrets(url)))
+    try:
+        password = urlparse(url or "").password
+    except ValueError:
+        password = None
+    for name, value in (("HA_TOKEN", token), ("The HA_URL password", password)):
+        if value and value in skipped:
+            logger.warning(
+                "%s is shorter than %d characters and is not redacted from logs",
+                name,
+                MIN_REDACTED_LENGTH,
+            )
+    if url:
+        _warn_about_unusable_url(url)
+
+
+@functools.cache
+def _warn_about_unusable_url(url: str) -> None:
+    """Once per URL: parts of HA_URL that break requests. Never echoes values."""
+    try:
+        parts = urlparse(url)
+        has_userinfo = parts.username is not None or parts.password is not None
+    except ValueError:
+        return
+    if has_userinfo:
+        # requests turns user:pass@ into Basic auth, replacing the Bearer token.
+        logger.warning(
+            "HA_URL must not contain credentials (user:password@): they replace "
+            "HA_TOKEN in requests and Home Assistant rejects them"
+        )
+    if parts.query or parts.fragment:
+        # Every request appends /api/... after it, so it can never work.
+        logger.warning("HA_URL must not contain a query (?...) or fragment (#...)")
+
+
+_MAX_UPSTREAM_MESSAGE = 200
+
+
+def describe_response_error(response: requests.Response) -> str:
+    """An error response for a result or exception, without the raw body.
+
+    A reverse proxy or front end can echo the request path, query or headers in its
+    error page, so the body is never passed on. Only Home Assistant's own JSON error
+    shape is: its string ``message``, with registered secrets masked and capped.
+    """
+    status = response.status_code
+    try:
+        data = response.json()
+    except ValueError:  # not JSON
+        data = None
+    message = data.get("message") if isinstance(data, dict) else None
+    if isinstance(message, str) and message.strip():
+        # Masked before capping, so a cut can never leave part of a secret.
+        return f"HTTP {status}: {mask_secrets(message)[:_MAX_UPSTREAM_MESSAGE]}"
+    return f"Home Assistant returned HTTP {status}"
+
+
+class HomeAssistantError(ValueError):
+    """A failed Home Assistant request, described without its URL.
+
+    requests puts the full request URL (userinfo, path prefix and query included) in
+    its exception text; this carries only the HTTP status or the origin instead.
+    A ValueError, as get_states and call_service have always raised for failures.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _status_of(exc: BaseException) -> int | None:
+    if isinstance(exc, HomeAssistantError):
+        return exc.status_code
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def describe_error(exc: BaseException, origin: str = "Home Assistant") -> str:
+    """Text for an exception that never carries a URL, a token or response data.
+
+    Our own HomeAssistantError keeps its message; a requests failure becomes its HTTP
+    status or the origin it could not reach; anything else is its type name.
+    """
+    if isinstance(exc, HomeAssistantError):
+        return str(exc)
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = _status_of(exc)
+        return (
+            f"Home Assistant returned HTTP {status}" if status else type(exc).__name__
+        )
+    if isinstance(exc, requests.exceptions.Timeout):
+        return f"Timed out connecting to {origin} ({type(exc).__name__})"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return f"Cannot connect to {origin} ({type(exc).__name__})"
+    if isinstance(exc, requests.exceptions.RequestException):
+        return f"Request to {origin} failed ({type(exc).__name__})"
+    return type(exc).__name__
+
+
+def _sanitized_errors[F: Callable[..., Any]](method: F) -> F:
+    """Re-raise a requests exception as a HomeAssistantError without the URL.
+
+    For HomeAssistantService methods. Raised outside the except block, so the
+    original (with the URL) is not chained as __context__ and never reaches a
+    traceback.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: HomeAssistantService, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            error = HomeAssistantError(
+                describe_error(exc, self.origin), _status_of(exc)
+            )
+        raise error
+
+    return cast(F, wrapper)
 
 
 class ConnectionType(Enum):
@@ -77,9 +213,13 @@ class HomeAssistantService:
             access_token: Long-lived access token
             verify_ssl: Whether to verify SSL certificates
         """
+        # Before anything can log or raise with them.
+        register_ha_secrets(url, access_token)
         self.url = url.rstrip("/")
         self.access_token = access_token
         self.verify_ssl = verify_ssl
+        # scheme://host[:port]: what logs, errors and tool results may show.
+        self.origin = safe_url(self.url)
         self.connection_type = self._detect_connection_type()
         self.headers = {
             "Authorization": f"Bearer {self.access_token}",
@@ -91,7 +231,9 @@ class HomeAssistantService:
         self.entities_cache: dict[str, dict[str, Any]] | None = None
 
         logger.info(
-            f"Initialized Home Assistant service ({self.connection_type.value}): {self.url}"
+            "Initialized Home Assistant service (%s): %s",
+            self.connection_type.value,
+            self.origin,
         )
 
     # ========== VALIDATION HELPERS ==========
@@ -152,7 +294,12 @@ class HomeAssistantService:
                 )
         except Exception as e:
             # If we can't validate, log warning but don't block
-            logger.warning(f"Could not validate service {domain}.{service}: {e}")
+            logger.warning(
+                "Could not validate service %s.%s: %s",
+                domain,
+                service,
+                describe_error(e, self.origin),
+            )
 
     def _validate_brightness(self, brightness: int | None) -> int | None:
         """Validate brightness value and return as integer"""
@@ -235,7 +382,9 @@ class HomeAssistantService:
                     "  • Areas are configured in Home Assistant UI"
                 )
         except Exception as e:
-            logger.warning(f"Could not validate area {area}: {e}")
+            logger.warning(
+                "Could not validate area %s: %s", area, describe_error(e, self.origin)
+            )
 
     def _detect_connection_type(self) -> ConnectionType:
         """Detect if this is a local or Nabu Casa connection"""
@@ -261,23 +410,24 @@ class HomeAssistantService:
                     "status": "success",
                     "message": data.get("message", "API running."),
                     "connection_type": self.connection_type.value,
-                    "url": self.url,
+                    "url": self.origin,
                 }
             else:
                 return {
                     "status": "error",
-                    "error": f"HTTP {response.status_code}",
+                    "error": f"Home Assistant returned HTTP {response.status_code}",
                     "connection_type": self.connection_type.value,
-                    "url": self.url,
+                    "url": self.origin,
                 }
         except Exception as e:
             return {
                 "status": "error",
-                "error": str(e),
+                "error": describe_error(e, self.origin),
                 "connection_type": self.connection_type.value,
-                "url": self.url,
+                "url": self.origin,
             }
 
+    @_sanitized_errors
     def get_config(self) -> dict[str, Any]:
         """Get Home Assistant configuration"""
         response = requests.get(
@@ -290,6 +440,7 @@ class HomeAssistantService:
         result: dict[str, Any] = response.json()
         return result
 
+    @_sanitized_errors
     def get_states(
         self,
         entity_ids: list[str] | None = None,
@@ -311,6 +462,8 @@ class HomeAssistantService:
         Returns:
             List of entity states
         """
+        states: list[dict[str, Any]] = []
+        error: HomeAssistantError | None = None
         try:
             response = requests.get(
                 f"{self.url}/api/states",
@@ -319,17 +472,21 @@ class HomeAssistantService:
                 timeout=self.timeout,
             )
             response.raise_for_status()
-            states: list[dict[str, Any]] = response.json()
+            states = response.json()
         except Exception as e:
-            logger.error(f"Failed to get states: {e}")
-            raise ValueError(
-                f"Failed to retrieve Home Assistant states: {e!s}\n"
+            reason = describe_error(e, self.origin)
+            logger.error("Failed to get states: %s", reason)
+            error = HomeAssistantError(
+                f"Failed to retrieve Home Assistant states: {reason}\n"
                 "To reduce response size:\n"
                 "  • Use domain parameter to filter by type (e.g., 'light', 'switch')\n"
                 "  • Use area parameter to filter by room/area\n"
                 "  • Use limit parameter to paginate results\n"
-                "  • Use specific entity_ids to get only what you need"
+                "  • Use specific entity_ids to get only what you need",
+                _status_of(e),
             )
+        if error is not None:  # raised here, so the original is not chained
+            raise error
 
         # Apply filters
         if entity_ids:
@@ -388,6 +545,7 @@ class HomeAssistantService:
 
         return states
 
+    @_sanitized_errors
     def call_service(
         self,
         domain: str,
@@ -451,27 +609,30 @@ class HomeAssistantService:
             else:
                 return {
                     "status": "error",
-                    "error": f"HTTP {response.status_code}: {response.text}",
+                    "error": describe_response_error(response),
                     "domain": domain,
                     "service": service,
                     "help": "Use `get_ha_services` to see available services",
                 }
+        # The URL is shown as its origin only: HA_URL may carry a password or a
+        # secret path prefix, and requests' own error text has the full URL. The
+        # requests handlers come first: InvalidURL is also a ValueError.
         except requests.exceptions.Timeout:
-            raise ValueError(
+            error = HomeAssistantError(
                 f"Connection to Home Assistant timed out after {self.timeout} seconds.\n"
                 "Possible issues:\n"
                 "  • Home Assistant is not running\n"
                 "  • Network connectivity issues\n"
                 "  • Incorrect HA_URL configuration\n"
-                f"  • Current URL: {self.url}\n"
+                f"  • Current URL: {self.origin}\n"
                 "To diagnose:\n"
                 "  • Use `get_ha_connection_status` to test the connection\n"
                 "  • Check if you can access Home Assistant in a browser\n"
                 "  • Verify firewall/port settings"
             )
         except requests.exceptions.ConnectionError as e:
-            raise ValueError(
-                f"Cannot connect to Home Assistant at {self.url}.\n"
+            error = HomeAssistantError(
+                f"Cannot connect to Home Assistant at {self.origin}.\n"
                 "Possible issues:\n"
                 "  • Home Assistant is not running\n"
                 "  • Wrong URL or port number\n"
@@ -480,19 +641,23 @@ class HomeAssistantService:
                 "  • Verify HA_URL environment variable\n"
                 "  • Check Home Assistant is running\n"
                 "  • Try using local URL if using Nabu Casa\n"
-                f"Original error: {e!s}"
+                f"Original error: {type(e).__name__}"
             )
-        except ValueError:
-            # Re-raise validation errors
-            raise
+        except ValueError as e:
+            if not isinstance(e, requests.exceptions.RequestException):
+                raise  # our own validation errors (401/404 above), as they are
+            error = HomeAssistantError(describe_error(e, self.origin))
         except Exception as e:
-            raise ValueError(
-                f"Unexpected error calling {domain}.{service}: {e!s}\n"
+            error = HomeAssistantError(
+                f"Unexpected error calling {domain}.{service}: "
+                f"{describe_error(e, self.origin)}\n"
                 "For help:\n"
                 "  • Use `get_ha_services` to verify the service exists\n"
                 "  • Use `get_ha_connection_status` to test connectivity\n"
-                "  • Check Home Assistant logs for more details"
+                "  • Check Home Assistant logs for more details",
+                _status_of(e),
             )
+        raise error  # outside the except blocks: the original is not chained
 
     def turn_on(self, entity_id: str | list[str], **kwargs: Any) -> dict[str, Any]:
         """Turn on an entity"""
@@ -600,6 +765,7 @@ class HomeAssistantService:
         data.update(kwargs)
         return self.call_service("notify", service_name, **data)
 
+    @_sanitized_errors
     def get_areas(self, minimal: bool = True) -> list[dict[str, Any]]:
         """Get all areas/rooms via WebSocket API
 
@@ -675,7 +841,7 @@ class HomeAssistantService:
                 ]
 
         except Exception as e:
-            logger.error(f"Failed to get areas: {e}")
+            logger.error("Failed to get areas: %s", describe_error(e, self.origin))
             # Try WebSocket as fallback
             areas = self._get_areas_via_websocket()
             if areas is not None:
@@ -753,9 +919,13 @@ class HomeAssistantService:
                 ws.close()
 
         except Exception as e:
-            logger.error(f"WebSocket connection failed: {e}")
+            # Type only: websocket-client's errors can carry the URL or headers.
+            logger.error(
+                "WebSocket connection to %s failed: %s", self.origin, type(e).__name__
+            )
             return None
 
+    @_sanitized_errors
     def get_devices(
         self, minimal: bool = True, limit: int | None = None, offset: int = 0
     ) -> list[dict[str, Any]]:
@@ -970,6 +1140,7 @@ class HomeAssistantService:
 
         return entities
 
+    @_sanitized_errors
     def get_services(self) -> dict[str, Any]:
         """Get all available services"""
         response = requests.get(
@@ -982,6 +1153,7 @@ class HomeAssistantService:
         result: dict[str, Any] = response.json()
         return result
 
+    @_sanitized_errors
     def get_history(
         self,
         entity_id: str,
@@ -1040,6 +1212,7 @@ class HomeAssistantService:
 
         return result
 
+    @_sanitized_errors
     def get_logbook(
         self,
         entity_id: str | None = None,
@@ -1081,6 +1254,7 @@ class HomeAssistantService:
         result: list[dict[str, Any]] = response.json()
         return result
 
+    @_sanitized_errors
     def fire_event(
         self, event_type: str, event_data: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -1107,10 +1281,11 @@ class HomeAssistantService:
         else:
             return {
                 "status": "error",
-                "error": f"HTTP {response.status_code}: {response.text}",
+                "error": describe_response_error(response),
                 "event_type": event_type,
             }
 
+    @_sanitized_errors
     def set_state(
         self, entity_id: str, state: str, attributes: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -2722,10 +2897,10 @@ All sensors of the specified type with current values
 
             return self.get_devices(minimal=minimal, limit=limit, offset=offset)
         except ValueError as e:
-            logger.error(f"Invalid parameters for get_devices: {e}")
+            logger.error(f"Invalid parameters for get_devices: {describe_error(e)}")
             return []
         except Exception as e:
-            logger.error(f"Error in get_devices: {e}")
+            logger.error(f"Error in get_devices: {describe_error(e)}")
             return []
 
     def get_entities_paginated_for_mcp(
@@ -2754,10 +2929,10 @@ All sensors of the specified type with current values
 
             return self.get_entities(minimal=minimal, limit=limit, offset=offset)
         except ValueError as e:
-            logger.error(f"Invalid parameters for get_entities: {e}")
+            logger.error(f"Invalid parameters for get_entities: {describe_error(e)}")
             return []
         except Exception as e:
-            logger.error(f"Error in get_entities: {e}")
+            logger.error(f"Error in get_entities: {describe_error(e)}")
             return []
 
     # Resource Methods
@@ -2798,7 +2973,9 @@ All sensors of the specified type with current values
             else:
                 return {"error": "Entity not found", "entity_id": entity_id}
         except Exception as e:
-            logger.error(f"Error getting state for entity {entity_id}: {e}")
+            logger.error(
+                f"Error getting state for entity {entity_id}: {describe_error(e)}"
+            )
             return {"error": str(e), "entity_id": entity_id}
 
     def get_entity_history_resource(
@@ -2831,7 +3008,9 @@ All sensors of the specified type with current values
                 "state_changes": len(history),
             }
         except Exception as e:
-            logger.error(f"Error getting history for entity {entity_id}: {e}")
+            logger.error(
+                f"Error getting history for entity {entity_id}: {describe_error(e)}"
+            )
             return {"error": str(e), "entity_id": entity_id}
 
     def get_scenes_resource(self) -> dict[str, Any]:
@@ -2841,7 +3020,7 @@ All sensors of the specified type with current values
             scenes = result.get("states", [])
             return {"scenes": scenes, "scene_count": len(scenes)}
         except Exception as e:
-            logger.error(f"Error getting scenes: {e}")
+            logger.error(f"Error getting scenes: {describe_error(e)}")
             return {"error": str(e)}
 
     def get_automations_resource(self) -> dict[str, Any]:
@@ -2855,7 +3034,7 @@ All sensors of the specified type with current values
                 "enabled_count": sum(1 for a in automations if a.get("state") == "on"),
             }
         except Exception as e:
-            logger.error(f"Error getting automations: {e}")
+            logger.error(f"Error getting automations: {describe_error(e)}")
             return {"error": str(e)}
 
     def get_scripts_resource(self) -> dict[str, Any]:
@@ -2865,7 +3044,7 @@ All sensors of the specified type with current values
             scripts = result.get("states", [])
             return {"scripts": scripts, "script_count": len(scripts)}
         except Exception as e:
-            logger.error(f"Error getting scripts: {e}")
+            logger.error(f"Error getting scripts: {describe_error(e)}")
             return {"error": str(e)}
 
     def get_sensors_by_type_resource(self, sensor_type: str) -> dict[str, Any]:
@@ -2894,7 +3073,9 @@ All sensors of the specified type with current values
                 "sensor_count": len(filtered_sensors),
             }
         except Exception as e:
-            logger.error(f"Error getting sensors of type {sensor_type}: {e}")
+            logger.error(
+                f"Error getting sensors of type {sensor_type}: {describe_error(e)}"
+            )
             return {"error": str(e), "sensor_type": sensor_type}
 
     def get_unavailable_entities_resource(self) -> dict[str, Any]:
@@ -2912,7 +3093,7 @@ All sensors of the specified type with current values
                 "total_entities": len(all_states),
             }
         except Exception as e:
-            logger.error(f"Error getting unavailable entities: {e}")
+            logger.error(f"Error getting unavailable entities: {describe_error(e)}")
             return {"error": str(e)}
 
     def categorize_sensors(self) -> dict[str, Any]:
@@ -2942,7 +3123,7 @@ All sensors of the specified type with current values
                 "recommendations": recommendations,
             }
         except Exception as e:
-            logger.error(f"Error categorizing sensors: {e}")
+            logger.error(f"Error categorizing sensors: {describe_error(e)}")
             return {"error": str(e)}
 
     def get_sensors_by_category(self, category: str) -> dict[str, Any]:
@@ -2972,7 +3153,7 @@ All sensors of the specified type with current values
 
             return {"category": category, "sensors": detailed, "count": len(detailed)}
         except Exception as e:
-            logger.error(f"Error getting sensors by category: {e}")
+            logger.error(f"Error getting sensors by category: {describe_error(e)}")
             return {"error": str(e)}
 
     def categorize_sensors_for_mcp(self) -> dict[str, Any]:

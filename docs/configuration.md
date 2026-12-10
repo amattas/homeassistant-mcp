@@ -1,6 +1,6 @@
 # Configuration
 
-The Home Assistant MCP server is configured through environment variables, typically via `.env.local` when running with Docker Compose.
+The Home Assistant MCP server is configured through environment variables: from the environment Docker or Docker Compose runs in, or from `.env.local` / `.env` when you run it with Python from the project directory.
 
 ## Core Environment Variables
 
@@ -49,5 +49,10 @@ Override with `CACHE_TTL_<NAME>` (seconds):
 
 ## Deployment Notes
 
-- For Docker Compose, edits to `.env.local` are picked up on restart.
-- For direct execution (without Docker), you can export variables in your shell before running `server.py` or `server_remote.py`.
+- Docker Compose does not read `.env.local`, and the image contains none: Compose passes
+  the variables from the environment it runs in (or from a `.env` file next to
+  `docker-compose.yml`, which Compose reads for substitution). Change them there and
+  recreate the container (`docker compose up -d`).
+- `.env.local` and `.env` are read only when the server runs with Python from the
+  project directory.
+- For direct execution (without Docker), you can export variables in your shell before running `python -m src.server` (stdio) or `python -m src.server_remote` (HTTP; see "Authentication" in the README).

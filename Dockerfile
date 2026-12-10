@@ -55,8 +55,10 @@ EXPOSE 8080
 
 # Lightweight health check that doesn't trigger service initialization
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/app/health').read()" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://localhost:%s/app/health' % (os.environ.get('PORT') or '8080'), timeout=2).read()" || exit 1
 
-# Run with uvloop and httptools for maximum performance
-# Single worker for scale-to-zero scenarios (less memory, faster startup)
-CMD ["python", "-m", "uvicorn", "src.server_remote:app", "--host", "0.0.0.0", "--port", "8080", "--loop", "uvloop", "--http", "httptools", "--workers", "1", "--log-level", "warning", "--no-access-log"]
+# The entry point validates MCP_API_KEY, refuses an unauthenticated start on a
+# non-loopback HOST (exit 1), and runs uvicorn itself (uvloop, httptools, one
+# process, warning log level, no access log). Never run `uvicorn` on the module
+# directly: that would skip those checks.
+CMD ["python", "-m", "src.server_remote"]

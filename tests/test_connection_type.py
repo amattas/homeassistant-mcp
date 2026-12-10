@@ -44,3 +44,26 @@ class TestDetectConnectionType:
     )
     def test_local_hosts(self, url):
         assert _service(url).connection_type is ConnectionType.LOCAL
+
+
+@pytest.mark.parametrize(
+    ("url", "logged"),
+    [
+        ("http://192.168.1.10:8123", "http://192.168.1.10:8123"),
+        (
+            "https://user:s3cret@example.ui.nabu.casa/private/path?token=abc#frag",
+            "https://example.ui.nabu.casa",
+        ),
+        ("http://[fd00::10]:8123/ha/", "http://[fd00::10]:8123"),
+    ],
+    ids=["plain", "userinfo-path-query", "ipv6"],
+)
+def test_init_logs_only_scheme_and_host(caplog, url, logged):
+    caplog.set_level("INFO", logger="src.services.homeassistant")
+    _service(url)
+    [message] = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Init")
+    ]
+    assert message.endswith(f": {logged}")
+    for part in ("user", "s3cret", "/private", "token=", "/ha", "frag"):
+        assert part not in message
