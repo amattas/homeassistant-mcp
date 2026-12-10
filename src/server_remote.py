@@ -29,7 +29,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._version import __version__
-from .log_redaction import HEALTH_PATH, MIN_SECRET_LENGTH, REDACTED, register_secrets
+from .log_redaction import HEALTH_PATH, MIN_REDACTED_LENGTH, REDACTED, register_secrets
 from .server import mcp
 from .services.homeassistant import register_ha_secrets
 
@@ -241,10 +241,10 @@ def create_app(api_key: str | None, md5_salt: str = "", *, host: str) -> FastAPI
         )
         mount_path = ""
         path_secrets = ()
-    if api_key and len(api_key) < MIN_SECRET_LENGTH:
+    if api_key and len(api_key) < MIN_REDACTED_LENGTH:
         logger.warning(
             "MCP_API_KEY is shorter than %d characters and is not redacted from logs",
-            MIN_SECRET_LENGTH,
+            MIN_REDACTED_LENGTH,
         )
     register_secrets(*path_secrets)
     # The HA token and URL too: the credential to the home itself, and a URL that

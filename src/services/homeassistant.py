@@ -15,7 +15,7 @@ import requests
 import websocket
 
 from ..log_redaction import (
-    MIN_SECRET_LENGTH,
+    MIN_REDACTED_LENGTH,
     mask_secrets,
     register_secrets,
     safe_url,
@@ -47,7 +47,7 @@ def register_ha_secrets(url: str | None, token: str | None) -> None:
             logger.warning(
                 "%s is shorter than %d characters and is not redacted from logs",
                 name,
-                MIN_SECRET_LENGTH,
+                MIN_REDACTED_LENGTH,
             )
     if url:
         _warn_about_unusable_url(url)

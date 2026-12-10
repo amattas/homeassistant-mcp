@@ -11,7 +11,7 @@ Coverage, stated precisely: the message, its arguments, exception text and stack
 info of records created through ``logging``. Not covered: ``extra`` fields (set after
 the record factory runs) and text written to stdout/stderr without ``logging``.
 
-Values shorter than ``MIN_SECRET_LENGTH`` are never registered: masking a short
+Values shorter than ``MIN_REDACTED_LENGTH`` are never registered: masking a short
 string everywhere would mangle every log line that happens to contain it.
 """
 
@@ -29,7 +29,7 @@ REDACTED = "[REDACTED]"
 # Shorter values are not redacted: they would mask ordinary text ("tt" in "http").
 # Every real secret here is far longer (the hash is 64 characters, an HA long-lived
 # token about 180) and an MCP_API_KEY under 16 characters already warns.
-MIN_SECRET_LENGTH = 8
+MIN_REDACTED_LENGTH = 8
 _DROPPED = "[log record dropped: redaction failed]"
 
 # The only request target uvicorn's loggers may print, compared byte for byte with
@@ -113,9 +113,9 @@ class _SecretRedactingFilter(logging.Filter):
 
     def add(self, *values: str) -> list[str]:
         """Redact these values; returns the ones skipped as too short (not empty)."""
-        skipped = [value for value in values if 0 < len(value) < MIN_SECRET_LENGTH]
+        skipped = [value for value in values if 0 < len(value) < MIN_REDACTED_LENGTH]
         self._secrets.update(
-            value for value in values if len(value) >= MIN_SECRET_LENGTH
+            value for value in values if len(value) >= MIN_REDACTED_LENGTH
         )
         if self._secrets:
             alternatives = sorted(self._secrets, key=len, reverse=True)
@@ -244,7 +244,7 @@ def register_secrets(*secrets: str | None) -> list[str]:
     """Redact these values from every log record from now on.
 
     Installs the record factory (once) even with nothing to register, so an entry
-    point can call it bare. Values shorter than MIN_SECRET_LENGTH are not
+    point can call it bare. Values shorter than MIN_REDACTED_LENGTH are not
     registered; they are returned so the caller can warn. Empty values are ignored.
     """
     skipped = _redacting_filter.add(*(secret for secret in secrets if secret))
